@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any
 from contextlib import contextmanager
 
-from .core import IPMatcher, ThreatType
+from .core import IPMatcher
 
 
 class DatabaseManager:

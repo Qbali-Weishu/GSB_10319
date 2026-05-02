@@ -1,28 +1,14 @@
 import ipaddress
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
 from typing import List, Optional, Set, Dict
-
-
-class ThreatType(Enum):
-    C2 = "C2"
-    SCANNER = "扫描器"
-    SPAM = "垃圾邮件"
-    MALWARE = "恶意软件"
-    PHISHING = "钓鱼"
-    BOTNET = "僵尸网络"
-    BRUTE_FORCE = "暴力破解"
-    TOR_EXIT = "Tor出口节点"
-    VPN = "VPN服务"
-    PROXY = "代理服务"
 
 
 @dataclass
 class IntelResult:
     ip: str
     is_malicious: bool
-    threat_types: List[ThreatType] = field(default_factory=list)
+    threat_types: List[str] = field(default_factory=list)
     first_seen: Optional[datetime] = None
     last_seen: Optional[datetime] = None
     confidence: int = 0
@@ -34,7 +20,7 @@ class IntelResult:
         return {
             "ip": self.ip,
             "is_malicious": self.is_malicious,
-            "threat_types": [t.value for t in self.threat_types],
+            "threat_types": self.threat_types,
             "first_seen": self.first_seen.isoformat() if self.first_seen else None,
             "last_seen": self.last_seen.isoformat() if self.last_seen else None,
             "confidence": self.confidence,

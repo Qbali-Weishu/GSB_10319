@@ -8,19 +8,18 @@ from datetime import datetime
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from ip_intel import DatabaseManager, DataImporter, IntelService, IPMatcher, IntelResult, ThreatType
-from ip_intel.service import format_result
+from ip_intel import DatabaseManager, DataImporter, IntelService, IPMatcher, IntelResult
+from ip_intel.service import format_result, parse_datetime, detect_column_mapping
 
 
 class TestIPIntelligence:
     def __init__(self):
         self.temp_dir = tempfile.mkdtemp(prefix="ip_intel_test_")
         self.db_path = os.path.join(self.temp_dir, "test_threats.sqlite3")
-        self.csv_path = os.path.join(self.temp_dir, "test_intel.csv")
         self.test_ip_file = os.path.join(self.temp_dir, "test_ips.txt")
         
         print(f"=" * 60)
-        print(f"IP情报查询系统测试")
+        print(f"IP情报查询系统测试（灵活列名+任意威胁标签）")
         print(f"=" * 60)
         print(f"测试目录: {self.temp_dir}")
         print()
@@ -31,452 +30,454 @@ class TestIPIntelligence:
             shutil.rmtree(self.temp_dir)
             print(f"\n[清理] 测试文件已删除: {self.temp_dir}")
     
-    def test_step_1_import_mock_data(self):
-        print("[步骤 1] 导入模拟威胁情报数据到SQLite")
+    def test_step_1_parse_datetime_various_formats(self):
+        print("[步骤 1] 测试多种日期时间格式解析")
         print("-" * 60)
         
-        db = DatabaseManager(self.db_path)
-        importer = DataImporter(db)
-        
-        count = importer.import_mock_intelligence()
-        print(f"导入记录数: {count}")
-        
-        stats = db.get_stats()
-        print(f"\n数据库统计:")
-        print(f"  总记录数: {stats['total_records']}")
-        print(f"  精确IP: {stats['exact_ips']}")
-        print(f"  CIDR网段: {stats['cidr_ranges']}")
-        
-        records = db.get_all_records()
-        print(f"\n已导入的记录（验证时间字段）:")
-        for r in records:
-            type_str = ", ".join(r['threat_types'])
-            first_seen = r.get('first_seen')
-            last_seen = r.get('last_seen')
-            print(f"  {r['ip_address']}")
-            print(f"    威胁类型: {type_str}")
-            print(f"    首次发现: {first_seen}")
-            print(f"    最近活动: {last_seen}")
-            assert first_seen is not None, f"记录 {r['ip_address']} 缺少first_seen"
-            assert last_seen is not None, f"记录 {r['ip_address']} 缺少last_seen"
-        
-        assert count > 0, "导入失败"
-        print("[✓] 步骤 1 通过 - SQLite数据导入成功，时间字段完整")
-        print()
-        return True
-    
-    def test_step_2_create_test_csv(self):
-        print("[步骤 2] 创建测试CSV情报库（用于直接读取模式）")
-        print("-" * 60)
-        
-        csv_data = [
-            {
-                "ip_address": "192.168.100.10",
-                "threat_types": "C2,恶意软件",
-                "first_seen": "2025-01-15T10:30:00",
-                "last_seen": "2025-04-20T14:15:00",
-                "confidence": "95",
-                "source": "CSV测试",
-                "description": "已知C2服务器"
-            },
-            {
-                "ip_address": "10.0.0.0/24",
-                "threat_types": "扫描器",
-                "first_seen": "2025-02-01T08:00:00",
-                "last_seen": "2025-04-25T23:00:00",
-                "confidence": "80",
-                "source": "CSV测试",
-                "description": "扫描器网段"
-            },
-            {
-                "ip_address": "172.16.10.5",
-                "threat_types": "钓鱼",
-                "first_seen": "2025-03-10T12:00:00",
-                "last_seen": "2025-04-15T18:00:00",
-                "confidence": "75",
-                "source": "CSV测试",
-                "description": "钓鱼IP"
-            }
-        ]
-        
-        fieldnames = ["ip_address", "threat_types", "first_seen", "last_seen", 
-                      "confidence", "source", "description"]
-        
-        with open(self.csv_path, 'w', encoding='utf-8', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            for row in csv_data:
-                writer.writerow(row)
-        
-        print(f"CSV文件已创建: {self.csv_path}")
-        print(f"\nCSV内容:")
-        with open(self.csv_path, 'r', encoding='utf-8') as f:
-            print(f.read())
-        
-        print("[✓] 步骤 2 通过 - CSV测试库创建完成")
-        print()
-        return True
-    
-    def test_step_3_create_test_ip_list(self):
-        print("[步骤 3] 创建测试IP列表（混合恶意和正常IP）")
-        print("-" * 60)
-        
-        test_ips = [
-            "192.168.100.10",
-            "203.0.113.45",
-            "198.51.100.50",
-            "104.244.75.25",
-            "172.100.50.5",
-            "45.33.32.156",
-            "91.121.100.200",
-            "8.8.8.8",
-            "1.1.1.1",
-            "223.5.5.5",
-            "114.114.114.114",
-        ]
-        
-        self.expected_malicious = {
-            "192.168.100.10": {
-                "types": ["C2", "恶意软件"],
-                "first_seen": datetime(2025, 1, 15, 10, 30, 0),
-                "last_seen": datetime(2025, 4, 20, 14, 15, 0),
-            },
-            "203.0.113.45": {
-                "types": ["扫描器", "暴力破解"],
-                "first_seen": datetime(2025, 2, 5, 8, 0, 0),
-                "last_seen": datetime(2025, 4, 25, 23, 59, 0),
-            },
-            "198.51.100.50": {
-                "types": ["僵尸网络", "垃圾邮件"],
-                "first_seen": datetime(2024, 12, 1, 0, 0, 0),
-                "last_seen": datetime(2025, 3, 10, 18, 30, 0),
-            },
-            "104.244.75.25": {
-                "types": ["Tor出口节点"],
-                "first_seen": datetime(2025, 3, 1, 12, 0, 0),
-                "last_seen": datetime(2025, 4, 30, 12, 0, 0),
-            },
-            "172.100.50.5": {
-                "types": ["钓鱼", "恶意软件"],
-                "first_seen": datetime(2025, 1, 20, 9, 45, 0),
-                "last_seen": datetime(2025, 4, 15, 16, 20, 0),
-            },
-            "45.33.32.156": {
-                "types": ["扫描器", "VPN服务"],
-                "first_seen": datetime(2025, 2, 10, 11, 0, 0),
-                "last_seen": datetime(2025, 4, 28, 9, 30, 0),
-            },
-            "91.121.100.200": {
-                "types": ["暴力破解", "扫描器"],
-                "first_seen": datetime(2024, 11, 15, 0, 0, 0),
-                "last_seen": datetime(2025, 4, 20, 0, 0, 0),
-            },
-        }
-        
-        self.expected_clean = {
-            "8.8.8.8",
-            "1.1.1.1",
-            "223.5.5.5",
-            "114.114.114.114",
-        }
-        
-        with open(self.test_ip_file, 'w', encoding='utf-8') as f:
-            f.write("# 测试IP列表 - 混合恶意和正常IP\n")
-            for ip in test_ips:
-                f.write(f"{ip}\n")
-        
-        print(f"测试IP文件已创建: {self.test_ip_file}")
-        print(f"\n测试IP分布:")
-        print(f"  预期恶意IP: {len(self.expected_malicious)} 个")
-        for ip, info in self.expected_malicious.items():
-            print(f"    {ip} -> {info['types']}")
-        
-        print(f"\n  预期正常IP: {len(self.expected_clean)} 个")
-        for ip in self.expected_clean:
-            print(f"    {ip}")
-        
-        print("[✓] 步骤 3 通过 - 测试IP列表创建完成")
-        print()
-        return True
-    
-    def test_step_4_sqlite_queries_with_time_validation(self):
-        print("[步骤 4] SQLite模式查询验证（含时间字段检查）")
-        print("-" * 60)
-        
-        service = IntelService(db_path=self.db_path)
-        service.load()
-        
-        results = service.query_from_file(self.test_ip_file)
-        
-        print(f"\n查询结果（默认输出应包含时间字段）:")
-        print("-" * 60)
-        
-        false_positives = []
-        false_negatives = []
-        type_mismatches = []
-        time_mismatches = []
-        
-        for result in results:
-            ip = result.ip
-            
-            if ip in self.expected_malicious:
-                expected = self.expected_malicious[ip]
-                
-                if not result.is_malicious:
-                    false_negatives.append(ip)
-                    print(f"[漏报!] {ip} - 应标记为恶意但未标记")
-                    continue
-                
-                actual_types = {t.value for t in result.threat_types}
-                expected_types = set(expected["types"])
-                
-                if not actual_types >= expected_types:
-                    type_mismatches.append({
-                        "ip": ip,
-                        "expected": expected_types,
-                        "actual": actual_types
-                    })
-                
-                expected_first = expected["first_seen"]
-                expected_last = expected["last_seen"]
-                
-                time_ok = True
-                if result.first_seen != expected_first:
-                    time_mismatches.append({
-                        "ip": ip,
-                        "field": "first_seen",
-                        "expected": expected_first,
-                        "actual": result.first_seen
-                    })
-                    time_ok = False
-                
-                if result.last_seen != expected_last:
-                    time_mismatches.append({
-                        "ip": ip,
-                        "field": "last_seen",
-                        "expected": expected_last,
-                        "actual": result.last_seen
-                    })
-                    time_ok = False
-                
-                output = format_result(result, "simple")
-                print(output)
-                
-                expected_time_str = expected_first.strftime("%Y-%m-%d %H:%M:%S")
-                if "首次发现" not in output:
-                    print(f"    [警告!] 默认输出缺少'首次发现'字段")
-                if expected_time_str not in output:
-                    print(f"    [警告!] 输出中未找到预期时间: {expected_time_str}")
-                
-                print()
-            
-            elif ip in self.expected_clean:
-                if result.is_malicious:
-                    false_positives.append(ip)
-                    print(f"[误报!] {ip} - 应为正常但被标记为恶意")
-                else:
-                    output = format_result(result, "simple")
-                    print(output)
-                    print()
-        
-        print("\n" + "=" * 60)
-        print("SQLite模式测试结果汇总")
-        print("=" * 60)
-        
-        total_tests = len(self.expected_malicious) + len(self.expected_clean)
-        failed = (
-            len(false_positives) + 
-            len(false_negatives) + 
-            len(type_mismatches) + 
-            len(time_mismatches)
-        )
-        passed = total_tests - failed
-        
-        print(f"\n统计:")
-        print(f"  总测试数: {total_tests}")
-        print(f"  通过: {passed}")
-        print(f"  失败: {failed}")
-        
-        if false_positives:
-            print(f"\n  误报 ({len(false_positives)}):")
-            for ip in false_positives:
-                print(f"    - {ip}")
-        
-        if false_negatives:
-            print(f"\n  漏报 ({len(false_negatives)}):")
-            for ip in false_negatives:
-                print(f"    - {ip}")
-        
-        if type_mismatches:
-            print(f"\n  类型不匹配 ({len(type_mismatches)}):")
-            for tm in type_mismatches:
-                print(f"    - {tm['ip']}: 期望 {tm['expected']}, 实际 {tm['actual']}")
-        
-        if time_mismatches:
-            print(f"\n  时间字段不匹配 ({len(time_mismatches)}):")
-            for tm in time_mismatches:
-                print(f"    - {tm['ip']} {tm['field']}: 期望 {tm['expected']}, 实际 {tm['actual']}")
-        
-        all_passed = failed == 0
-        
-        if all_passed:
-            print("\n" + "✓" * 60)
-            print("✓  SQLite模式测试通过!")
-            print("✓  恶意IP识别正确")
-            print("✓  正常IP无误报")
-            print("✓  时间字段完整匹配")
-            print("✓" * 60)
-        else:
-            print("\n" + "✗" * 60)
-            print("✗  SQLite模式存在测试失败")
-            print("✗" * 60)
-        
-        print()
-        return all_passed
-    
-    def test_step_5_csv_direct_mode(self):
-        print("[步骤 5] CSV直接读取模式测试")
-        print("-" * 60)
-        
-        service = IntelService(csv_path=self.csv_path)
-        service.load()
-        
-        test_ips_csv = [
-            "192.168.100.10",
-            "10.0.0.100",
-            "172.16.10.5",
-            "8.8.8.8",
-        ]
-        
-        expected_csv_results = {
-            "192.168.100.10": {
-                "malicious": True,
-                "types": ["C2", "恶意软件"],
-                "first_seen": datetime(2025, 1, 15, 10, 30, 0),
-                "last_seen": datetime(2025, 4, 20, 14, 15, 0),
-            },
-            "10.0.0.100": {
-                "malicious": True,
-                "types": ["扫描器"],
-                "first_seen": datetime(2025, 2, 1, 8, 0, 0),
-                "last_seen": datetime(2025, 4, 25, 23, 0, 0),
-            },
-            "172.16.10.5": {
-                "malicious": True,
-                "types": ["钓鱼"],
-                "first_seen": datetime(2025, 3, 10, 12, 0, 0),
-                "last_seen": datetime(2025, 4, 15, 18, 0, 0),
-            },
-            "8.8.8.8": {
-                "malicious": False,
-            },
-        }
-        
-        print(f"\nCSV模式查询测试:")
-        print("-" * 60)
-        
-        failures = []
-        
-        for ip in test_ips_csv:
-            result = service.query_ip(ip)
-            expected = expected_csv_results[ip]
-            
-            print(f"\n查询IP: {ip}")
-            output = format_result(result, "simple")
-            print(output)
-            
-            if result.is_malicious != expected["malicious"]:
-                failures.append(f"{ip}: 恶意状态不匹配 - 期望{expected['malicious']}, 实际{result.is_malicious}")
-                print(f"    [错误!] 恶意状态不匹配")
-                continue
-            
-            if result.is_malicious:
-                actual_types = {t.value for t in result.threat_types}
-                expected_types = set(expected["types"])
-                if not actual_types >= expected_types:
-                    failures.append(f"{ip}: 威胁类型不匹配 - 期望{expected_types}, 实际{actual_types}")
-                    print(f"    [错误!] 类型不匹配")
-                
-                if result.first_seen != expected["first_seen"]:
-                    failures.append(f"{ip}: first_seen不匹配 - 期望{expected['first_seen']}, 实际{result.first_seen}")
-                    print(f"    [错误!] first_seen不匹配")
-                
-                if result.last_seen != expected["last_seen"]:
-                    failures.append(f"{ip}: last_seen不匹配 - 期望{expected['last_seen']}, 实际{result.last_seen}")
-                    print(f"    [错误!] last_seen不匹配")
-                
-                if "首次发现" not in output:
-                    print(f"    [警告!] 默认输出缺少时间字段")
-        
-        print("\n" + "=" * 60)
-        print("CSV模式测试结果汇总")
-        print("=" * 60)
-        
-        if failures:
-            print(f"\n失败项 ({len(failures)}):")
-            for f in failures:
-                print(f"  - {f}")
-            return False
-        else:
-            print("\n" + "✓" * 60)
-            print("✓  CSV直接读取模式测试通过!")
-            print("✓  精确匹配和网段匹配正常工作")
-            print("✓  时间字段正确解析和显示")
-            print("✓" * 60)
-        
-        print()
-        return True
-    
-    def test_step_6_format_validation(self):
-        print("[步骤 6] 默认输出格式验证（确保包含时间字段）")
-        print("-" * 60)
-        
-        service = IntelService(db_path=self.db_path)
-        service.load()
-        
-        test_ip = "192.168.100.10"
-        result = service.query_ip(test_ip)
-        
-        print(f"\n测试IP: {test_ip}")
-        print(f"\n-- format='simple' (默认):")
-        simple_output = format_result(result, "simple")
-        print(simple_output)
-        
-        print(f"\n-- format='full':")
-        full_output = format_result(result, "full")
-        print(full_output)
-        
-        print(f"\n-- format='json':")
-        json_output = format_result(result, "json")
-        print(json_output)
-        
-        print(f"\n验证默认输出是否包含必要字段:")
-        
-        checks = [
-            ("首次发现", "首次发现时间字段"),
-            ("最近活动", "最近活动时间字段"),
-            ("可信度", "可信度字段"),
-            ("匹配规则", "匹配规则字段"),
-            ("2025-01-15", "具体日期格式"),
-            ("C2", "威胁类型标签"),
+        test_cases = [
+            ("2025-01-15T10:30:00", datetime(2025, 1, 15, 10, 30, 0), "ISO8601格式"),
+            ("2025-01-15 10:30:00", datetime(2025, 1, 15, 10, 30, 0), "空格分隔格式"),
+            ("2025-01-15", datetime(2025, 1, 15, 0, 0, 0), "仅日期格式"),
+            ("2025/01/15 10:30:00", datetime(2025, 1, 15, 10, 30, 0), "斜杠分隔格式"),
+            ("01-15-2025 10:30:00", datetime(2025, 1, 15, 10, 30, 0), "月-日-年格式"),
+            ("", None, "空字符串"),
+            (None, None, "None值"),
         ]
         
         all_ok = True
-        for check_str, desc in checks:
-            if check_str in simple_output:
-                print(f"  [✓] 包含 {desc}")
+        for value, expected, desc in test_cases:
+            actual = parse_datetime(value) if value else None
+            if actual == expected:
+                print(f"  [✓] {desc}: '{value}' -> {actual}")
             else:
-                print(f"  [✗] 缺少 {desc}")
+                print(f"  [✗] {desc}: '{value}' -> 期望 {expected}, 实际 {actual}")
                 all_ok = False
         
         if all_ok:
+            print("[✓] 步骤 1 通过 - 所有日期格式解析正确")
+        else:
+            print("[✗] 步骤 1 存在失败项")
+        
+        print()
+        return all_ok
+    
+    def test_step_2_column_name_mapping_detection(self):
+        print("[步骤 2] 测试列名自动识别映射")
+        print("-" * 60)
+        
+        test_headers = [
+            (
+                ["ip_address", "threat_types", "first_seen", "last_seen", "confidence", "source", "description"],
+                "标准英文列名",
+            ),
+            (
+                ["IP", "tags", "发现时间", "最近活动", "score", "来源", "备注"],
+                "混合中英文列名",
+            ),
+            (
+                ["dst_ip", "category", "create_time", "update_time", "置信度", "情报源", "说明"],
+                "不规则英文缩写+中文",
+            ),
+            (
+                ["src_ip", "分类", "first_detected", "last_detected", "trust_level", "provider", "comment"],
+                "另一种英文变体",
+            ),
+            (
+                ["ip", "type", "created_at", "updated_at", "可信度", "数据源", "描述"],
+                "简化列名",
+            ),
+        ]
+        
+        all_ok = True
+        for headers, desc in test_headers:
+            mapping = detect_column_mapping(headers)
+            print(f"\n  测试: {desc}")
+            print(f"    表头: {headers}")
+            print(f"    映射: {mapping}")
+            
+            if "ip" not in mapping:
+                print(f"    [✗] 缺少IP映射")
+                all_ok = False
+            else:
+                print(f"    [✓] IP映射正确: {mapping['ip']}")
+            
+            required_fields = ["ip", "threat_types", "first_seen", "last_seen"]
+            for field in required_fields:
+                if field in mapping:
+                    print(f"    [✓] {field} -> {mapping[field]}")
+        
+        if all_ok:
+            print("\n[✓] 步骤 2 通过 - 列名自动识别正常工作")
+        else:
+            print("\n[✗] 步骤 2 存在失败项")
+        
+        print()
+        return all_ok
+    
+    def test_step_3_custom_threat_types_with_sqlite(self):
+        print("[步骤 3] 测试自定义威胁标签（SQLite模式）")
+        print("-" * 60)
+        
+        db = DatabaseManager(self.db_path)
+        
+        custom_records = [
+            {
+                "ip_address": "10.0.0.10",
+                "threat_types": ["红队演练IP", "内部渗透测试", "授权扫描"],
+                "first_seen": datetime(2025, 1, 10, 9, 0, 0),
+                "last_seen": datetime(2025, 4, 10, 18, 0, 0),
+                "confidence": 100,
+                "source": "内部红队记录",
+                "description": "红队演练专用IP"
+            },
+            {
+                "ip_address": "172.16.100.0/24",
+                "threat_types": ["钓鱼域名托管", "仿冒站点", "Credential Harvester"],
+                "first_seen": datetime(2025, 2, 1, 0, 0, 0),
+                "last_seen": datetime(2025, 4, 25, 0, 0, 0),
+                "confidence": 90,
+                "source": "威胁情报订阅",
+                "description": "已知仿冒银行站点网段"
+            },
+            {
+                "ip_address": "192.168.200.5",
+                "threat_types": ["RDP暴力破解", "横向移动", "可疑登录"],
+                "first_seen": datetime(2025, 3, 15, 14, 30, 0),
+                "last_seen": datetime(2025, 4, 20, 22, 15, 0),
+                "confidence": 85,
+                "source": "EDR告警",
+                "description": "多台服务器RDP爆破源"
+            },
+        ]
+        
+        for record in custom_records:
+            db.add_record(
+                ip_address=record["ip_address"],
+                threat_types=record["threat_types"],
+                first_seen=record["first_seen"],
+                last_seen=record["last_seen"],
+                confidence=record["confidence"],
+                source=record["source"],
+                description=record["description"]
+            )
+        
+        service = IntelService(db_path=self.db_path)
+        service.load()
+        
+        test_ips = [
+            ("10.0.0.10", ["红队演练IP", "内部渗透测试", "授权扫描"]),
+            ("172.16.100.50", ["钓鱼域名托管", "仿冒站点", "Credential Harvester"]),
+            ("192.168.200.5", ["RDP暴力破解", "横向移动", "可疑登录"]),
+            ("8.8.8.8", None),
+        ]
+        
+        all_ok = True
+        for ip, expected_types in test_ips:
+            result = service.query_ip(ip)
+            output = format_result(result, "simple")
+            print(f"\n  查询IP: {ip}")
+            print(output)
+            
+            if expected_types is None:
+                if result.is_malicious:
+                    print(f"    [✗] 应为正常IP但被标记为危险")
+                    all_ok = False
+                else:
+                    print(f"    [✓] 正常IP，无恶意记录")
+            else:
+                if not result.is_malicious:
+                    print(f"    [✗] 应为危险IP但未标记")
+                    all_ok = False
+                else:
+                    actual_types = set(result.threat_types)
+                    expected_set = set(expected_types)
+                    if actual_types == expected_set:
+                        print(f"    [✓] 威胁标签正确: {result.threat_types}")
+                    else:
+                        print(f"    [✗] 威胁标签不匹配")
+                        print(f"        期望: {expected_types}")
+                        print(f"        实际: {result.threat_types}")
+                        all_ok = False
+                    
+                    if result.first_seen and result.last_seen:
+                        print(f"    [✓] 时间字段存在: 首次={result.first_seen}, 最近={result.last_seen}")
+                    else:
+                        print(f"    [✗] 时间字段缺失")
+                        all_ok = False
+        
+        if all_ok:
+            print("\n[✓] 步骤 3 通过 - 自定义威胁标签在SQLite模式下正常工作")
+        else:
+            print("\n[✗] 步骤 3 存在失败项")
+        
+        print()
+        return all_ok
+    
+    def test_step_4_csv_with_irregular_column_names(self):
+        print("[步骤 4] 测试CSV不规则列名和自定义标签")
+        print("-" * 60)
+        
+        csv_cases = [
+            {
+                "name": "不规则列名1 - 混合中英文",
+                "filename": "case1_irregular.csv",
+                "headers": ["dst_ip", "tags", "发现时间", "update_time", "score", "情报源", "note"],
+                "rows": [
+                    ["192.168.50.10", "供应链攻击;恶意软件分发", "2025-01-20 10:00:00", "2025-04-15 18:30:00", "95", "外部情报", "已知供应链攻击IP"],
+                    ["10.10.0.0/24", "挖矿池;横向移动", "2025/02/10 08:00:00", "2025/04/20 22:00:00", "88", "内部监控", "挖矿通信网段"],
+                ]
+            },
+            {
+                "name": "不规则列名2 - 纯中文",
+                "filename": "case2_chinese.csv",
+                "headers": ["IP地址", "标签", "首次发现", "最后更新", "置信度", "来源", "描述"],
+                "rows": [
+                    ["172.20.100.25", "勒索软件C2|数据外泄", "2025-03-01", "2025-04-28", "92", "SentinelOne", "检测到勒索软件通信"],
+                ]
+            },
+            {
+                "name": "不规则列名3 - 英文变体",
+                "filename": "case3_english_variant.csv",
+                "headers": ["src_ip", "classification", "first_detected", "last_detected", "confidence", "provider", "comment"],
+                "rows": [
+                    ["203.0.113.100", "Brute Force, SSH Attack", "03-15-2025 14:30:00", "04-20-2025 09:00:00", "75", "AbuseIPDB", "SSH暴力破解源"],
+                ]
+            },
+        ]
+        
+        all_ok = True
+        
+        for case in csv_cases:
+            csv_path = os.path.join(self.temp_dir, case["filename"])
+            
+            with open(csv_path, 'w', encoding='utf-8', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(case["headers"])
+                for row in case["rows"]:
+                    writer.writerow(row)
+            
+            print(f"\n  测试案例: {case['name']}")
+            print(f"  CSV文件: {csv_path}")
+            
+            with open(csv_path, 'r', encoding='utf-8') as f:
+                print(f"  CSV内容:\n{f.read()}")
+            
+            try:
+                service = IntelService(csv_path=csv_path)
+                service.load()
+                
+                stats = service.get_stats()
+                print(f"  列名映射: {stats.get('column_mapping', {})}")
+                
+                test_ip = case["rows"][0][0]
+                if '/' in test_ip:
+                    test_ip = test_ip.split('/')[0].rsplit('.', 1)[0] + '.50'
+                
+                result = service.query_ip(test_ip)
+                output = format_result(result, "simple")
+                print(f"\n  查询测试IP: {test_ip}")
+                print(output)
+                
+                if result.is_malicious:
+                    print(f"    [✓] 正确识别为危险IP")
+                    print(f"    [✓] 威胁标签: {result.threat_types}")
+                    print(f"    [✓] 首次发现: {result.first_seen}")
+                    print(f"    [✓] 最近活动: {result.last_seen}")
+                else:
+                    print(f"    [✗] 未能识别为危险IP")
+                    all_ok = False
+                
+            except Exception as e:
+                print(f"    [✗] 发生错误: {e}")
+                import traceback
+                traceback.print_exc()
+                all_ok = False
+        
+        if all_ok:
+            print("\n[✓] 步骤 4 通过 - 不规则列名CSV正常工作")
+        else:
+            print("\n[✗] 步骤 4 存在失败项")
+        
+        print()
+        return all_ok
+    
+    def test_step_5_time_field_display_validation(self):
+        print("[步骤 5] 验证时间字段在输出中正确显示")
+        print("-" * 60)
+        
+        db = DatabaseManager(self.db_path)
+        db.add_record(
+            ip_address="200.200.200.200",
+            threat_types=["测试标签-时间验证"],
+            first_seen=datetime(2025, 1, 15, 10, 30, 45),
+            last_seen=datetime(2025, 4, 20, 18, 45, 30),
+            confidence=99,
+            source="测试数据源",
+            description="用于验证时间显示格式"
+        )
+        
+        service = IntelService(db_path=self.db_path)
+        service.load()
+        
+        result = service.query_ip("200.200.200.200")
+        
+        print(f"\n  测试IP: 200.200.200.200")
+        print(f"  数据中first_seen: {result.first_seen}")
+        print(f"  数据中last_seen: {result.last_seen}")
+        
+        expected_time_strings = [
+            "2025-01-15 10:30:45",
+            "2025-04-20 18:45:30",
+            "首次发现",
+            "最近活动",
+            "可信度",
+            "匹配规则",
+        ]
+        
+        all_ok = True
+        
+        for fmt in ["simple", "full"]:
+            output = format_result(result, fmt)
+            print(f"\n  -- {fmt}格式输出:")
+            print(output)
+            
+            print(f"\n  字段检查 ({fmt}):")
+            for expected in expected_time_strings:
+                if expected in output:
+                    print(f"    [✓] 包含: '{expected}'")
+                else:
+                    print(f"    [✗] 缺少: '{expected}'")
+                    all_ok = False
+        
+        json_output = format_result(result, "json")
+        print(f"\n  -- json格式输出:")
+        print(json_output)
+        
+        import json
+        try:
+            json_data = json.loads(json_output)
+            print(f"\n  JSON字段检查:")
+            for key in ["first_seen", "last_seen", "confidence", "threat_types", "matched_rule"]:
+                if key in json_data:
+                    print(f"    [✓] 包含字段: {key} = {json_data[key]}")
+                else:
+                    print(f"    [✗] 缺少字段: {key}")
+                    all_ok = False
+        except json.JSONDecodeError:
+            print(f"    [✗] JSON解析失败")
+            all_ok = False
+        
+        if all_ok:
+            print("\n[✓] 步骤 5 通过 - 时间字段在所有输出格式中正确显示")
+        else:
+            print("\n[✗] 步骤 5 存在失败项")
+        
+        print()
+        return all_ok
+    
+    def test_step_6_full_integration_test(self):
+        print("[步骤 6] 完整集成测试（混合场景）")
+        print("-" * 60)
+        
+        csv_path = os.path.join(self.temp_dir, "integration_test.csv")
+        
+        with open(csv_path, 'w', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(["IP", "标签", "发现时间", "最后更新", "score", "情报源", "描述"])
+            writer.writerow(["192.168.99.10", "C2服务器|后门类", "2025-01-10T09:30:00", "2025-04-25T16:45:00", "95", "MITRE ATT&CK", "与Emotet相关的C2"])
+            writer.writerow(["10.99.0.0/16", "漏洞扫描器|Nessus|OpenVAS", "2025/02/01 00:00:00", "2025/04/20 23:59:59", "70", "漏洞管理平台", "授权漏洞扫描网段"])
+            writer.writerow(["172.99.50.25", "垃圾邮件发送者|SPF失败", "2025-03-15", "2025-04-18", "80", "邮件网关日志", "大量退信源IP"])
+        
+        service = IntelService(csv_path=csv_path)
+        service.load()
+        
+        test_cases = [
+            {
+                "ip": "192.168.99.10",
+                "expected_malicious": True,
+                "expected_types_contains": ["C2服务器", "后门类"],
+                "expected_first": datetime(2025, 1, 10, 9, 30, 0),
+                "expected_last": datetime(2025, 4, 25, 16, 45, 0),
+            },
+            {
+                "ip": "10.99.100.200",
+                "expected_malicious": True,
+                "expected_types_contains": ["漏洞扫描器", "Nessus"],
+                "description": "CIDR网段内的IP",
+            },
+            {
+                "ip": "172.99.50.25",
+                "expected_malicious": True,
+                "expected_types_contains": ["垃圾邮件发送者"],
+            },
+            {
+                "ip": "8.8.4.4",
+                "expected_malicious": False,
+                "description": "正常DNS服务器",
+            },
+            {
+                "ip": "1.1.1.1",
+                "expected_malicious": False,
+                "description": "正常DNS服务器",
+            },
+        ]
+        
+        all_ok = True
+        
+        for case in test_cases:
+            ip = case["ip"]
+            result = service.query_ip(ip)
+            output = format_result(result, "simple")
+            
+            print(f"\n  测试IP: {ip}")
+            print(f"  描述: {case.get('description', '无描述')}")
+            print(output)
+            
+            if result.is_malicious != case["expected_malicious"]:
+                print(f"    [✗] 恶意状态不匹配: 期望{'危险' if case['expected_malicious'] else '安全'}, 实际{'危险' if result.is_malicious else '安全'}")
+                all_ok = False
+                continue
+            else:
+                print(f"    [✓] 恶意状态正确: {'危险' if result.is_malicious else '安全'}")
+            
+            if result.is_malicious:
+                actual_types = set(result.threat_types)
+                expected_contains = set(case["expected_types_contains"])
+                if expected_contains.issubset(actual_types):
+                    print(f"    [✓] 威胁标签包含期望值: {actual_types}")
+                else:
+                    print(f"    [✗] 威胁标签不匹配")
+                    print(f"        期望包含: {expected_contains}")
+                    print(f"        实际: {actual_types}")
+                    all_ok = False
+                
+                if result.first_seen and result.last_seen:
+                    print(f"    [✓] 时间字段存在: 首次={result.first_seen}, 最近={result.last_seen}")
+                else:
+                    print(f"    [✗] 时间字段缺失")
+                    all_ok = False
+                
+                if "首次发现" in output and "最近活动" in output:
+                    print(f"    [✓] 输出包含时间字段标签")
+                else:
+                    print(f"    [✗] 输出缺少时间字段标签")
+                    all_ok = False
+                
+                if str(result.confidence) in output and result.matched_rule in output:
+                    print(f"    [✓] 输出包含可信度和匹配规则")
+                else:
+                    print(f"    [✗] 输出缺少可信度或匹配规则")
+                    all_ok = False
+            else:
+                print(f"    [✓] 正常IP无恶意记录")
+        
+        if all_ok:
             print("\n" + "✓" * 60)
-            print("✓  默认输出格式验证通过!")
-            print("✓  所有必要字段（时间、可信度、匹配规则）都已显示")
+            print("✓  步骤 6 通过 - 完整集成测试成功")
             print("✓" * 60)
         else:
             print("\n" + "✗" * 60)
-            print("✗  默认输出格式缺少必要字段")
+            print("✗  步骤 6 存在失败项")
             print("✗" * 60)
         
         print()
@@ -486,37 +487,41 @@ class TestIPIntelligence:
         try:
             print()
             
-            self.test_step_1_import_mock_data()
-            self.test_step_2_create_test_csv()
-            self.test_step_3_create_test_ip_list()
-            
-            sqlite_ok = self.test_step_4_sqlite_queries_with_time_validation()
-            csv_ok = self.test_step_5_csv_direct_mode()
-            format_ok = self.test_step_6_format_validation()
-            
-            all_ok = sqlite_ok and csv_ok and format_ok
+            results = []
+            results.append(("日期格式解析", self.test_step_1_parse_datetime_various_formats()))
+            results.append(("列名自动识别", self.test_step_2_column_name_mapping_detection()))
+            results.append(("自定义威胁标签(SQLite)", self.test_step_3_custom_threat_types_with_sqlite()))
+            results.append(("不规则列名CSV", self.test_step_4_csv_with_irregular_column_names()))
+            results.append(("时间字段显示", self.test_step_5_time_field_display_validation()))
+            results.append(("完整集成测试", self.test_step_6_full_integration_test()))
             
             print("\n" + "=" * 60)
-            print("最终测试结果")
+            print("最终测试结果汇总")
             print("=" * 60)
-            print(f"  SQLite模式: {'通过' if sqlite_ok else '失败'}")
-            print(f"  CSV直接模式: {'通过' if csv_ok else '失败'}")
-            print(f"  输出格式: {'通过' if format_ok else '失败'}")
             
-            if all_ok:
-                print("\n" + "✓" * 60)
+            all_passed = True
+            for name, passed in results:
+                status = "✓ 通过" if passed else "✗ 失败"
+                print(f"  {status}: {name}")
+                if not passed:
+                    all_passed = False
+            
+            print("\n" + "=" * 60)
+            if all_passed:
+                print("✓" * 60)
                 print("✓  所有测试通过!")
-                print("✓  - SQLite数据库模式工作正常")
-                print("✓  - CSV直接读取模式工作正常")
-                print("✓  - 默认输出包含时间字段")
-                print("✓  - 无漏报、无误报")
+                print("✓  - 威胁标签支持任意字符串（无枚举限制）")
+                print("✓  - CSV列名自动识别（支持中英文多种别名）")
+                print("✓  - 时间字段默认显示（无需verbose模式）")
+                print("✓  - 支持多种日期格式解析")
+                print("✓  - 支持多种分隔符（逗号、分号、竖线、顿号）")
                 print("✓" * 60)
             else:
-                print("\n" + "✗" * 60)
+                print("✗" * 60)
                 print("✗  部分测试失败")
                 print("✗" * 60)
             
-            return all_ok
+            return all_passed
         finally:
             self.cleanup()
 

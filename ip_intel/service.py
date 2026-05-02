@@ -5,8 +5,123 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 
-from .core import IPMatcher, IntelResult, ThreatType
+from .core import IPMatcher, IntelResult
 from .database import DatabaseManager
+
+
+COLUMN_MAPPINGS = {
+    "ip": [
+        "ip_address", "ip", "IP", "IpAddress", "ip_addr", "address", 
+        "dst_ip", "src_ip", "remote_ip", "IP地址", "ip地址", "目标IP", "源IP"
+    ],
+    "threat_types": [
+        "threat_types", "tags", "type", "category", "classification", 
+        "threat_tag", "标签", "威胁类型", "分类", "type", "威胁标签"
+    ],
+    "first_seen": [
+        "first_seen", "first_seen_time", "发现时间", "首次发现", 
+        "first_detected", "create_time", "created_at", "首次检测", "发现日期"
+    ],
+    "last_seen": [
+        "last_seen", "last_seen_time", "最近活动", "last_detected", 
+        "update_time", "updated_at", "最后更新", "最近检测", "最后活动"
+    ],
+    "confidence": [
+        "confidence", "可信度", "score", "置信度", "trust_level", 
+        "分数", "可信值", "置信值"
+    ],
+    "source": [
+        "source", "来源", "情报源", "provider", "数据源", 
+        "情报来源", "数据来源"
+    ],
+    "description": [
+        "description", "描述", "note", "备注", "comment", 
+        "说明", "详情", "描述信息"
+    ],
+}
+
+
+def detect_column_mapping(header_row: List[str]) -> Dict[str, str]:
+    mapping = {}
+    
+    for field, possible_names in COLUMN_MAPPINGS.items():
+        for header in header_row:
+            normalized_header = header.strip().lower()
+            for possible in possible_names:
+                if normalized_header == possible.lower() or normalized_header == possible.replace('_', '').lower():
+                    mapping[field] = header
+                    break
+            if field in mapping:
+                break
+    
+    return mapping
+
+
+def parse_datetime(value: str) -> Optional[datetime]:
+    if not value or not value.strip():
+        return None
+    
+    value = value.strip()
+    
+    year_first_formats = [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S.%f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y/%m/%d",
+        "%Y.%m.%d %H:%M:%S",
+        "%Y.%m.%d",
+    ]
+    
+    for fmt in year_first_formats:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    
+    month_day_year_formats = [
+        "%m-%d-%Y %H:%M:%S",
+        "%m-%d-%Y %H:%M",
+        "%m-%d-%Y",
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%Y",
+        "%m.%d.%Y %H:%M:%S",
+        "%m.%d.%Y",
+    ]
+    
+    for fmt in month_day_year_formats:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    
+    day_month_year_formats = [
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+        "%d-%m-%Y",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d/%m/%Y",
+        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y",
+    ]
+    
+    for fmt in day_month_year_formats:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        pass
+    
+    return None
 
 
 class CSVIntelLoader:
@@ -14,6 +129,28 @@ class CSVIntelLoader:
         self.csv_path = Path(csv_path)
         if not self.csv_path.exists():
             raise FileNotFoundError(f"CSV文件不存在: {csv_path}")
+        
+        self.column_mapping = None
+        self._detect_columns()
+    
+    def _detect_columns(self):
+        with open(self.csv_path, 'r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            try:
+                header_row = next(reader)
+            except StopIteration:
+                raise ValueError("CSV文件为空")
+        
+        self.column_mapping = detect_column_mapping(header_row)
+        
+        if "ip" not in self.column_mapping:
+            raise ValueError(f"CSV文件缺少IP地址列。支持的列名: {COLUMN_MAPPINGS['ip']}")
+    
+    def get_column(self, row: Dict, field: str, default: Any = "") -> Any:
+        col_name = self.column_mapping.get(field)
+        if col_name and col_name in row:
+            return row[col_name]
+        return default
     
     def load_to_matcher(self, matcher: IPMatcher) -> int:
         matcher.clear()
@@ -21,45 +158,46 @@ class CSVIntelLoader:
         
         with open(self.csv_path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
-            for row in reader:
-                ip_address = row.get('ip_address', '').strip()
+            for row_num, row in enumerate(reader, start=2):
+                ip_address = self.get_column(row, 'ip', '').strip()
                 if not ip_address:
                     continue
                 
-                threat_types_str = row.get('threat_types', '').strip()
+                threat_types_str = self.get_column(row, 'threat_types', '').strip()
                 if not threat_types_str:
-                    continue
+                    threat_types = ["可疑IP"]
+                else:
+                    separators = [',', ';', '|', '、']
+                    for sep in separators:
+                        if sep in threat_types_str:
+                            threat_types = [t.strip() for t in threat_types_str.split(sep) if t.strip()]
+                            break
+                    else:
+                        threat_types = [threat_types_str.strip()]
                 
-                threat_types = [t.strip() for t in threat_types_str.split(',') if t.strip()]
+                first_seen_str = self.get_column(row, 'first_seen', '')
+                first_seen = parse_datetime(first_seen_str)
                 
-                first_seen = None
-                if row.get('first_seen'):
-                    try:
-                        first_seen = datetime.fromisoformat(row['first_seen'].strip())
-                    except (ValueError, TypeError):
-                        pass
+                last_seen_str = self.get_column(row, 'last_seen', '')
+                last_seen = parse_datetime(last_seen_str)
                 
-                last_seen = None
-                if row.get('last_seen'):
-                    try:
-                        last_seen = datetime.fromisoformat(row['last_seen'].strip())
-                    except (ValueError, TypeError):
-                        pass
+                confidence_str = self.get_column(row, 'confidence', '50')
+                try:
+                    confidence = int(confidence_str.strip())
+                except (ValueError, TypeError):
+                    confidence = 50
                 
-                confidence = 50
-                if row.get('confidence'):
-                    try:
-                        confidence = int(row['confidence'].strip())
-                    except (ValueError, TypeError):
-                        pass
+                source = self.get_column(row, 'source', 'csv').strip()
+                description = self.get_column(row, 'description', '').strip()
                 
                 metadata = {
                     "threat_types": threat_types,
                     "first_seen": first_seen,
                     "last_seen": last_seen,
                     "confidence": confidence,
-                    "source": row.get('source', 'csv').strip(),
-                    "description": row.get('description', '').strip()
+                    "source": source,
+                    "description": description,
+                    "row_num": row_num,
                 }
                 
                 try:
@@ -69,7 +207,7 @@ class CSVIntelLoader:
                         matcher.add_exact_ip(ip_address, metadata)
                     loaded_count += 1
                 except ValueError as e:
-                    print(f"跳过无效记录: {ip_address} - {e}")
+                    print(f"跳过无效记录 (行{row_num}): {ip_address} - {e}")
         
         return loaded_count
     
@@ -80,6 +218,7 @@ class CSVIntelLoader:
         return {
             "source": "csv",
             "file": str(self.csv_path),
+            "column_mapping": self.column_mapping,
             "exact_ips": len(entries.get("exact_ips", [])),
             "cidr_ranges": len(entries.get("cidr_ranges", []))
         }
@@ -123,12 +262,7 @@ class IntelService:
                 is_malicious=False
             )
         
-        threat_types = []
-        for t in match_result.get("threat_types", []):
-            try:
-                threat_types.append(ThreatType(t))
-            except ValueError:
-                pass
+        threat_types = match_result.get("threat_types", [])
         
         return IntelResult(
             ip=ip,
@@ -175,7 +309,7 @@ def format_result(result: IntelResult, format_type: str = "simple") -> str:
         return json.dumps(result.to_dict(), ensure_ascii=False, default=str)
     elif format_type == "full":
         if result.is_malicious:
-            threat_str = ", ".join([t.value for t in result.threat_types])
+            threat_str = ", ".join(result.threat_types)
             lines = [
                 f"[危险] {result.ip}",
                 f"  威胁类型: {threat_str}",
@@ -191,7 +325,7 @@ def format_result(result: IntelResult, format_type: str = "simple") -> str:
             return f"[安全] {result.ip} - 无恶意记录"
     else:
         if result.is_malicious:
-            threat_str = ", ".join([t.value for t in result.threat_types])
+            threat_str = ", ".join(result.threat_types)
             first_seen = format_datetime(result.first_seen)
             last_seen = format_datetime(result.last_seen)
             return (
@@ -210,11 +344,20 @@ def main():
         description="IP情报查询服务 - 用于应急响应时快速检查IP信誉",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
+CSV列名自动识别（支持多种别名）:
+  IP: ip_address, ip, IP, IpAddress, ip_addr, address, dst_ip, src_ip, remote_ip
+  威胁类型: threat_types, tags, type, category, classification, threat_tag, 标签, 威胁类型, 分类
+  首次发现: first_seen, first_seen_time, 发现时间, 首次发现, first_detected, create_time, created_at
+  最近活动: last_seen, last_seen_time, 最近活动, last_detected, update_time, updated_at, 最后更新
+  可信度: confidence, 可信度, score, 置信度, trust_level
+  来源: source, 来源, 情报源, provider, 数据源
+  描述: description, 描述, note, 备注, comment, 说明
+
 示例:
   # 使用SQLite数据库查询
   python -m ip_intel --db threat_db.sqlite3 --query-ips suspicious_ips.txt
   
-  # 直接使用CSV文件作为库（无需导入）
+  # 直接使用CSV文件作为库（无需导入，支持任意列名）
   python -m ip_intel --csv intel.csv --query-ips suspicious_ips.txt
   
   # 导入模拟数据到SQLite
@@ -224,16 +367,13 @@ def main():
   python -m ip_intel --db threat_db.sqlite3 --ip 192.168.100.10
   
   # 显示统计信息
-  python -m ip_intel --db threat_db.sqlite3 --stats
-  
-  # 输出JSON格式
-  python -m ip_intel --csv intel.csv --query-ips ips.txt --format json
+  python -m ip_intel --csv intel.csv --stats
         """
     )
     
     source_group = parser.add_mutually_exclusive_group(required=True)
     source_group.add_argument("--db", help="SQLite数据库路径")
-    source_group.add_argument("--csv", help="CSV情报库路径（直接使用，无需导入）")
+    source_group.add_argument("--csv", help="CSV情报库路径（直接使用，支持任意列名）")
     
     parser.add_argument("--ip", help="查询单个IP")
     parser.add_argument("--query-ips", dest="query_file", help="从文件读取IP列表查询")
